@@ -1,0 +1,63 @@
+version: '3.8'
+
+services:
+  # 1. Metadata Storage (Section 5)
+  postgres:
+    image: postgres:15-alpine
+    container_name: qflix-db
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: qflix_metadata
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - qflix-network
+
+ # Messaging Service (Section 7)
+  nats:
+    image: nats:2.9-alpine
+    container_name: qflix-nats
+    ports:
+      - "4222:4222" # Client port
+      - "8222:8222" # Monitoring port
+    networks:
+      - qflix-network
+
+  # 3. Object Storage (Section 8)
+  minio:
+    image: minio/minio
+    container_name: qflix-s3
+    ports:
+      - "9000:9000" # API requests
+      - "9001:9001" # Web Console GUI
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - qflix-network
+
+  # 4. Media Gateway (Section 8)
+  # This acts as your "CDN" entry point
+  nginx-gateway:
+    image: nginx:alpine
+    container_name: qflix-cdn
+    ports:
+      - "8080:80"
+    networks:
+      - qflix-network
+    depends_on:
+      - minio
+
+networks:
+  qflix-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  minio_data:
