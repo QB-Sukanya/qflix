@@ -1,6 +1,7 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { getDataSourceToken } from '@nestjs/typeorm';
+import { Repository, DataSource } from 'typeorm';
 import { Asset, AssetStatus } from '../../core/entities/asset.entity';
 import { AssetFile, FileKind } from '../../core/entities/assetFile.entity';
 import { CreateAssetDto } from './dto/create-asset.dto';
@@ -17,7 +18,9 @@ export class AssetService {
     @InjectRepository(AssetFile)
     private readonly assetFileRepository: Repository<AssetFile>,
     private readonly minioService: MinioService,
-  ) {}
+    @Inject(getDataSourceToken())
+    private readonly dataSource: DataSource,
+  ) { }
 
   async createAsset(createAssetDto: CreateAssetDto): Promise<Asset> {
     const asset = this.assetRepository.create({
@@ -27,6 +30,26 @@ export class AssetService {
     });
 
     return await this.assetRepository.save(asset);
+  }
+
+  /**
+   * Function to list all assets with optional filtering by status and type
+   */
+  async listAssets(
+    status?: AssetStatus,
+    type?: string,
+  ): Promise<Asset[]> {
+    const query = this.assetRepository.createQueryBuilder('asset');
+
+    if (status) {
+      query.andWhere('asset.status = :status', { status });
+    }
+
+    if (type) {
+      query.andWhere('asset.type = :type', { type });
+    }
+
+    return await query.getMany();
   }
 
   /**
@@ -65,36 +88,41 @@ export class AssetService {
         'A primary video already exists for this asset. Only one video is allowed per asset.',
       );
     }
+    return await this.dataSource.transaction(async transactionEntityManager => {
+      // Generate storage key
+      const storageKey = `assets/${assetId}/source/video.mp4`;
 
-    // Generate storage key
-    const storageKey = `assets/${assetId}/source/video.mp4`;
+      // Create asset_files record
+      const assetFile = this.assetFileRepository.create({
+        assetId: assetId,
+        kind: FileKind.VIDEO,
+        storageBucket: this.minioService.getBucketName(),
+        storageKey: storageKey,
+        contentType: 'video/mp4',
+        language: null,
+        sizeBytes: null,
+      });
 
-    // Create asset_files record
-    const assetFile = this.assetFileRepository.create({
-      assetId: assetId,
-      kind: FileKind.VIDEO,
-      storageBucket: this.minioService.getBucketName(),
-      storageKey: storageKey,
-      contentType: 'video/mp4',
-      language: null,
-      sizeBytes: null,
+      console.log('Creating asset file record for video upload:', assetFile);
+
+      // Save using transaction entity manager
+      await transactionEntityManager.save(AssetFile, assetFile);
+
+      // Update asset status to UPLOADING
+      asset.status = AssetStatus.UPLOADING;
+      // Save using transaction entity manager
+      await transactionEntityManager.save(Asset, asset);
+
+      // Generate presigned URL
+      const presignedUrl =
+        await this.minioService.generatePresignedUploadUrl(storageKey);
+
+      return {
+        presignedUrl,
+        storageKey,
+        bucketName: this.minioService.getBucketName(),
+      };
     });
-
-    await this.assetFileRepository.save(assetFile);
-
-    // Update asset status to UPLOADING
-    asset.status = AssetStatus.UPLOADING;
-    await this.assetRepository.save(asset);
-
-    // Generate presigned URL
-    const presignedUrl =
-      await this.minioService.generatePresignedUploadUrl(storageKey);
-
-    return {
-      presignedUrl,
-      storageKey,
-      bucketName: this.minioService.getBucketName(),
-    };
   }
 
   /**

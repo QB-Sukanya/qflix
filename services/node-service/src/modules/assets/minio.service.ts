@@ -14,8 +14,8 @@ export class MinioService {
       endPoint: host,
       port: port ? parseInt(port) : 9000,
       useSSL: process.env.MINIO_USE_SSL === 'true',
-      accessKey: process.env.MINIO_ACCESS_KEY || 'minioadmin',
-      secretKey: process.env.MINIO_SECRET_KEY || 'minioadmin',
+      accessKey: process.env.MINIO_ACCESS_KEY || 'admin',
+      secretKey: process.env.MINIO_SECRET_KEY || 'password',
     });
   }
 

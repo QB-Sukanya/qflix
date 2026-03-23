@@ -7,6 +7,7 @@ import {
   Param,
   HttpStatus,
   HttpCode,
+  Query,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -22,11 +23,11 @@ import { UploadAudioDto } from './dto/upload-audio.dto';
 import { UploadSubtitleDto } from './dto/upload-subtitle.dto';
 import { PresignedUrlResponse } from './dto/presigned-url.response';
 import { Asset, AssetStatus } from '../../core/entities/asset.entity';
-
+import { ListAssetsDto } from './dto/list-assets.dto';
 @ApiTags('assets')
 @Controller('assets')
 export class AssetController {
-  constructor(private readonly assetService: AssetService) {}
+  constructor(private readonly assetService: AssetService) { }
 
   /**
    * UC-01: Create a new media asset
@@ -47,6 +48,27 @@ export class AssetController {
   })
   async createAsset(@Body() createAssetDto: CreateAssetDto): Promise<Asset> {
     return await this.assetService.createAsset(createAssetDto);
+  }
+
+  /**
+   * UC-01: List all assets with optional filtering by status and type
+   */
+  @Get()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'List all media assets',
+    description:
+      'Retrieve a list of all media assets with optional filtering by status and type.',
+  })
+  @ApiOkResponse({
+    description: 'List of assets retrieved successfully',
+    type: [Asset],
+  })
+  async listAssets(
+    @Query() queryParams: ListAssetsDto,
+  ): Promise<Asset[]> {
+    const { status, type } = queryParams;
+    return await this.assetService.listAssets(status as AssetStatus | undefined, type);
   }
 
   /**
