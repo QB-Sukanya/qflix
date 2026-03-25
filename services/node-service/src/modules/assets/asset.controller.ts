@@ -19,6 +19,7 @@ import {
 } from '@nestjs/swagger';
 import { AssetService } from './asset.service';
 import { CreateAssetDto } from './dto/create-asset.dto';
+import { UpdateAssetStatusDto } from './dto/update-asset-status.dto';
 import { UploadAudioDto } from './dto/upload-audio.dto';
 import { UploadSubtitleDto } from './dto/upload-subtitle.dto';
 import { PresignedUrlResponse } from './dto/presigned-url.response';
@@ -174,7 +175,7 @@ export class AssetController {
    * UC-02: Update asset status (used to confirm upload completion)
    * Can transition: UPLOADING -> UPLOADED, UPLOADING -> FAILED, UPLOADED -> PROCESSING, etc.
    */
-  @Patch(':id/status')
+  @Patch(':id/confirm-upload')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Update asset status',
@@ -191,8 +192,8 @@ export class AssetController {
   @ApiNotFoundResponse({ description: 'Asset not found' })
   async updateAssetStatus(
     @Param('id') assetId: string,
-    @Body('status') status: AssetStatus,
+    @Body() updateAssetStatusDto: UpdateAssetStatusDto,
   ): Promise<Asset> {
-    return await this.assetService.updateAssetStatus(assetId, status);
+    return await this.assetService.updateAssetStatus(assetId, updateAssetStatusDto.status);
   }
 }
