@@ -16,6 +16,7 @@ import {
   ApiBadRequestResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
+  ApiResponse,
 } from '@nestjs/swagger';
 import { AssetService } from './asset.service';
 import { CreateAssetDto } from './dto/create-asset.dto';
@@ -195,5 +196,46 @@ export class AssetController {
     @Body() updateAssetStatusDto: UpdateAssetStatusDto,
   ): Promise<Asset> {
     return await this.assetService.updateAssetStatus(assetId, updateAssetStatusDto.status);
+  }
+
+  /**
+   * US-06: Submit asset for processing
+   * Transitions asset from UPLOADED to PROCESSING and triggers async job
+   * 
+   * **NOT idempotent**: Calling this endpoint twice on the same asset will result in:
+   * - First request: 200 OK (asset submitted)
+   * - Second request: 409 Conflict (asset already in PROCESSING)
+   * 
+   * To prevent accidental submission, check asset status before retrying.
+   */
+  @Post(':id/submit')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Submit asset for processing',
+    description:
+      'Transition asset from UPLOADED to PROCESSING and publish job to Redis Streams for Worker to consume. Admin receives immediate response; processing happens asynchronously. NOTE: Not idempotent—retrying with same asset results in 409.',
+  })
+  @ApiOkResponse({
+    description: 'Asset submitted for processing successfully',
+    type: Asset,
+  })
+  @ApiBadRequestResponse({
+    description: 'Primary video file missing in storage or MinIO timeout',
+  })
+  @ApiNotFoundResponse({ description: 'Asset not found' })
+  @ApiResponse({
+    status: 409,
+    description:
+      'Asset not in UPLOADED status (already submitted, still uploading, etc.). NOT idempotent—retrying is not safe.',
+  })
+  @ApiResponse({
+    status: 500,
+    description:
+      'Failed to queue processing job (Redis error), database constraint violation, or asset locked by concurrent operation. Check logs for details.',
+  })
+  async submitForProcessing(
+    @Param('id') assetId: string,
+  ): Promise<Asset> {
+    return await this.assetService.submitAssetForProcessing(assetId);
   }
 }

@@ -1,7 +1,7 @@
-import { Injectable, BadRequestException, NotFoundException, Inject } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, Inject, ConflictException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { getDataSourceToken } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, QueryFailedError } from 'typeorm';
 import { Asset, AssetStatus } from '../../core/entities/asset.entity';
 import { AssetFile, FileKind } from '../../core/entities/assetFile.entity';
 import { CreateAssetDto } from './dto/create-asset.dto';
@@ -9,15 +9,19 @@ import { UploadAudioDto } from './dto/upload-audio.dto';
 import { UploadSubtitleDto } from './dto/upload-subtitle.dto';
 import { PresignedUrlResponse } from './dto/presigned-url.response';
 import { MinioService } from './minio.service';
+import { RedisStreamService } from '../../common/redis/redis-stream.service';
 
 @Injectable()
 export class AssetService {
+  private readonly logger = new Logger(AssetService.name);
+
   constructor(
     @InjectRepository(Asset)
     private readonly assetRepository: Repository<Asset>,
     @InjectRepository(AssetFile)
     private readonly assetFileRepository: Repository<AssetFile>,
     private readonly minioService: MinioService,
+    private readonly redisStreamService: RedisStreamService,
     @Inject(getDataSourceToken())
     private readonly dataSource: DataSource,
   ) { }
@@ -29,7 +33,11 @@ export class AssetService {
       status: AssetStatus.DRAFT,
     });
 
-    return await this.assetRepository.save(asset);
+    const savedAsset = await this.assetRepository.save(asset);
+    this.logger.log(
+      `Asset created: ID=${savedAsset.id}, Title="${savedAsset.title}", Type=${savedAsset.type}`,
+    );
+    return savedAsset;
   }
 
   /**
@@ -58,6 +66,7 @@ export class AssetService {
   async getAssetById(id: string): Promise<Asset> {
     const asset = await this.assetRepository.findOne({ where: { id } });
     if (!asset) {
+      this.logger.warn(`Asset not found: ${id}`);
       throw new NotFoundException(`Asset with id ${id} not found`);
     }
     return asset;
@@ -73,6 +82,9 @@ export class AssetService {
 
     // Validate precondition
     if (asset.status !== AssetStatus.DRAFT) {
+      this.logger.warn(
+        `Video upload requested for asset ${assetId} but status is ${asset.status}, expected DRAFT`,
+      );
       throw new BadRequestException(
         `Asset must be in DRAFT status to upload video. Current status: ${asset.status}`,
       );
@@ -283,6 +295,9 @@ export class AssetService {
       !validTransitions[asset.status] ||
       !validTransitions[asset.status].includes(newStatus)
     ) {
+      this.logger.warn(
+        `Invalid status transition for asset ${assetId}: ${asset.status} → ${newStatus}`,
+      );
       throw new BadRequestException(
         `Cannot transition from ${asset.status} to ${newStatus}`,
       );
@@ -291,7 +306,123 @@ export class AssetService {
     asset.status = newStatus;
     asset.error = null; // Clear error on successful status update
 
-    return await this.assetRepository.save(asset);
+    const savedAsset = await this.assetRepository.save(asset);
+    this.logger.log(`Asset ${assetId} status updated: ${asset.status} → ${newStatus}`);
+    return savedAsset;
+  }
+
+  /**
+   * Helper method: Check if object exists in MinIO with timeout protection
+   * Prevents hanging requests if MinIO is unreachable
+   * @param storageKey - Path to object in MinIO
+   * @param timeoutMs - Timeout in milliseconds (default 5000ms)
+   * @returns true if object exists, false if not or timeout
+   */
+  private async checkMinioObjectWithTimeout(
+    storageKey: string,
+    timeoutMs: number = 5000,
+  ): Promise<boolean> {
+    try {
+      return await Promise.race([
+        this.minioService.objectExists(storageKey),
+        new Promise<boolean>((_, reject) =>
+          setTimeout(() => reject(new Error('MinIO timeout')), timeoutMs),
+        ),
+      ]);
+    } catch (error) {
+      if (error.message === 'MinIO timeout') {
+        this.logger.warn(
+          `MinIO request timeout for key: ${storageKey}. Treating as not found.`,
+        );
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * US-06: Submit asset for processing
+   * Transition asset from UPLOADED to PROCESSING and publish job to Redis Streams
+   * Preconditions:
+   *   - Asset must be in UPLOADED status
+   *   - Primary video must exist in MinIO
+   * Side effects:
+   *   - Updates asset status to PROCESSING
+   *   - Publishes job message to 'processing-jobs' stream
+   * @param assetId - The ID of the asset to submit
+   * @returns Updated asset object with PROCESSING status
+   * @throws NotFoundException if asset not found
+   * @throws ConflictException if asset not in UPLOADED status
+   * @throws BadRequestException if primary video missing
+   * @throws InternalServerErrorException if Redis publish fails or DB error
+   */
+  async submitAssetForProcessing(assetId: string): Promise<Asset> {
+    return await this.dataSource.transaction(async (entityManager) => {
+      // Step 1: Fetch asset
+      const asset = await entityManager.findOne(Asset, { where: { id: assetId } });
+      if (!asset) {
+        throw new NotFoundException(
+          `Asset with id ${assetId} not found`,
+        );
+      }
+
+      // Step 2: Validate status is UPLOADED
+      if (asset.status !== AssetStatus.UPLOADED) {
+        throw new ConflictException(
+          `Asset must be in UPLOADED status to submit for processing. Current status: ${asset.status}`,
+        );
+      }
+
+      // Step 3: Validate primary video exists in MinIO (with timeout protection)
+      const videoStorageKey = `assets/${assetId}/source/video.mp4`;
+      const videoExists = await this.checkMinioObjectWithTimeout(videoStorageKey);
+      if (!videoExists) {
+        throw new BadRequestException(
+          `Primary video file not found in storage. Expected: ${videoStorageKey}`,
+        );
+      }
+
+      // Step 4: Update asset status to PROCESSING
+      try {
+        asset.status = AssetStatus.PROCESSING;
+        asset.error = null;
+        const updatedAsset = await entityManager.save(asset);
+
+        // Step 5: Publish processing job to Redis Streams
+        // Note: if this fails, transaction rolls back
+        await this.redisStreamService.publish('processing-jobs', {
+          asset_id: assetId,
+        });
+
+        this.logger.log(
+          `Asset ${assetId} submitted for processing. Status: UPLOADED → PROCESSING. Job published to Redis.`,
+        );
+
+        return updatedAsset;
+      } catch (error) {
+        // Handle database-specific errors with clearer messages
+        if (error instanceof QueryFailedError) {
+          this.logger.error(
+            `Database error while updating asset ${assetId}: ${error.message}`,
+            error.stack,
+          );
+
+          // Check for specific database errors
+          if (error.message.includes('lock') || error.message.includes('DEADLOCK')) {
+            throw new ConflictException(
+              'Asset is currently being modified. Please retry later.',
+            );
+          }
+
+          throw new Error(
+            'Failed to update asset status. Please retry the operation.',
+          );
+        }
+
+        // Re-throw other errors (will be handled by NestJS exception filter)
+        throw error;
+      }
+    });
   }
 
   /**
@@ -301,6 +432,10 @@ export class AssetService {
     const asset = await this.getAssetById(assetId);
     asset.status = AssetStatus.FAILED;
     asset.error = errorMessage;
-    return await this.assetRepository.save(asset);
+    const savedAsset = await this.assetRepository.save(asset);
+    this.logger.error(
+      `Asset ${assetId} marked as FAILED: ${errorMessage}`,
+    );
+    return savedAsset;
   }
 }

@@ -6,6 +6,7 @@ import { Asset } from './core/entities/asset.entity';
 import { AssetFile } from './core/entities/assetFile.entity';
 import { Playback } from './core/entities/playback.entity';
 import { AssetModule } from './modules/assets/asset.module';
+import { RedisModule } from './common/redis/redis.module';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { AssetModule } from './modules/assets/asset.module';
       synchronize: true,
       logging: false,
     }),
+    RedisModule,
     AssetModule,
   ],
   controllers: [AppController],

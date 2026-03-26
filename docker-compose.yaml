@@ -16,6 +16,20 @@ services:
     networks:
       - qflix-network
 
+  # 2. Message Broker - Redis Streams (for async jobs)
+  redis:
+    image: redis:7-alpine
+    container_name: qflix-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - qflix-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
  # Messaging Service (Section 7)
   nats:
     image: nats:2.9-alpine
